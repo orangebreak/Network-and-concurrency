@@ -6,6 +6,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "memstat.h"
 
 uint64
 sys_exit(void)
@@ -42,22 +43,34 @@ sys_sbrk(void)
   uint64 addr;
   int t;
   int n;
+  struct proc *p = myproc();
 
   argint(0, &n);
   argint(1, &t);
-  addr = myproc()->sz;
+  addr = p->sz;
 
-  if(t == SBRK_EAGER || n < 0) {
+  if(n > 0) {
+    if((p->sz + n) < p->sz) {
+      return -1;
+    }
+    if((p->sz + n) >= TRAPFRAME) {
+      return -1;
+    }
+    
+    if(t == SBRK_EAGER) {
+      if(growproc(n) < 0) {
+        return -1;
+      }
+    } else {
+      if((p->sz + n) > (uint64)2 * 1024 * 1024 * 1024) {
+        return -1;
+      }
+      p->sz += n;
+    }
+  } else if(n < 0) {
     if(growproc(n) < 0) {
       return -1;
     }
-  } else {
-    // Lazily allocate memory for this process: increase its memory
-    // size but don't allocate memory. If the processes uses the
-    // memory, vmfault() will allocate it.
-    if(addr + n < addr)
-      return -1;
-    myproc()->sz += n;
   }
   return addr;
 }
@@ -104,4 +117,15 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_memstat(void)
+{
+  uint64 addr;
+  struct proc *p = myproc();
+  
+  argaddr(0, &addr);
+  
+  return get_memstat(p, addr);
 }

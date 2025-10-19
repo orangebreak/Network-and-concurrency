@@ -24,6 +24,10 @@ void            consputc(int);
 
 // exec.c
 int             kexec(char*, char**);
+int             make_swap_for_proc(struct proc*);
+int             perms_from_flags(int);
+void            build_swap_name(int pid, char *buf, int max);
+
 
 // file.c
 struct file*    filealloc(void);
@@ -33,6 +37,8 @@ void            fileinit(void);
 int             fileread(struct file*, uint64, int n);
 int             filestat(struct file*, uint64 addr);
 int             filewrite(struct file*, uint64, int n);
+struct inode*   create(char *path, short type, short major, short minor);
+
 
 // fs.c
 void            fsinit(int);
@@ -54,6 +60,8 @@ void            stati(struct inode*, struct stat*);
 int             writei(struct inode*, int, uint64, uint, uint);
 void            itrunc(struct inode*);
 void            ireclaim(int);
+int             remove_file(char *path);
+
 
 // kalloc.c
 void*           kalloc(void);
@@ -169,6 +177,9 @@ int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
 uint64          vmfault(pagetable_t, uint64, int);
+int             do_evict(void);
+int             get_memstat(struct proc*, uint64);
+
 
 // plic.c
 void            plicinit(void);

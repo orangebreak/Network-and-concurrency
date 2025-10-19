@@ -8,6 +8,7 @@
 #include "spinlock.h"
 #include "riscv.h"
 #include "defs.h"
+#include "proc.h"
 
 void freerange(void *pa_start, void *pa_end);
 
@@ -69,14 +70,31 @@ void *
 kalloc(void)
 {
   struct run *r;
+  struct proc *p = myproc();
 
   acquire(&kmem.lock);
   r = kmem.freelist;
+  
+  if(r == 0) {
+    release(&kmem.lock);
+    
+    if(p != 0 && p->mem_count >= RSET_MAX_PAGES) {
+      if(do_evict() < 0) {
+        return 0;
+      }
+      
+      acquire(&kmem.lock);
+      r = kmem.freelist;
+    } else {
+      return 0;
+    }
+  }
+
   if(r)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
   if(r)
-    memset((char*)r, 5, PGSIZE); // fill with junk
+    memset((char*)r, 5, PGSIZE);
   return (void*)r;
 }

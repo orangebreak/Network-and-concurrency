@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "file.h"
 
 struct cpu cpus[NCPU];
 
@@ -125,6 +126,19 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
+  p->mem_count = 0;
+  memset(p->swap_slots, 0, sizeof(p->swap_slots));
+  p->fifo_start = 0;
+  p->fifo_end = 0;
+  p->seq_num = 0;
+  
+  int idx = 0;
+  while(idx < RSET_MAX_PAGES) {
+    p->pages_in_mem[idx] = 0;
+    p->page_dirty[idx] = 0;
+    idx++;
+  }
+
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
@@ -231,7 +245,7 @@ userinit(void)
   release(&p->lock);
 }
 
-// Shrink user memory by n bytes.
+// Grow or shrink user memory by n bytes.
 // Return 0 on success, -1 on failure.
 int
 growproc(int n)
@@ -241,6 +255,9 @@ growproc(int n)
 
   sz = p->sz;
   if(n > 0){
+    if(sz + n > TRAPFRAME) {
+      return -1;
+    }
     if((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
       return -1;
     }
@@ -284,6 +301,17 @@ kfork(void)
     if(p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
+
+  if(p->exe_file)
+    np->exe_file = idup(p->exe_file);
+  else
+    np->exe_file = 0;
+
+  np->text_size = p->text_size;
+  np->data_size = p->data_size;
+
+  np->swap = 0;
+  memset(np->swap_slots, 0, sizeof(np->swap_slots));
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
@@ -338,6 +366,36 @@ kexit(int status)
   }
 
   begin_op();
+
+  if(p->swap) {
+    char name_buf[MAXPATH];
+    build_swap_name(p->pid, name_buf, MAXPATH);
+    
+    int freed = 0;
+    int slot_idx = 0;
+    while(slot_idx < MAX_SWAP_PAGES) {
+      if((p->swap_slots[slot_idx/8] & (1 << (slot_idx%8)))) {
+        freed++;
+      }
+      slot_idx++;
+    }
+    printf("[pid %d] SWAPCLEANUP freed_slots=%d\n", p->pid, freed);
+
+    ilock(p->swap->ip);
+    itrunc(p->swap->ip);
+    iunlock(p->swap->ip);
+    
+    fileclose(p->swap);
+    p->swap = 0;
+    
+    remove_file(name_buf);
+  }
+
+  if(p->exe_file){
+    iput(p->exe_file);
+    p->exe_file = 0;
+  }
+
   iput(p->cwd);
   end_op();
   p->cwd = 0;

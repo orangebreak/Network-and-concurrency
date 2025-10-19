@@ -68,9 +68,70 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+  } else if(r_scause() == 12 || r_scause() == 13 || r_scause() == 15) {
+    uint64 va = r_stval();
+    pte_t *pte;
+
+    acquire(&p->lock);
+    if(PGROUNDDOWN(va) >= MAXVA) {
+      pte = 0;
+    } else {
+      pte = walk(p->pagetable, va, 0);
+    }
+
+    if(r_scause() == 15 && pte != 0 && (*pte & PTE_V) && !(*pte & PTE_W)) {
+      if((*pte & PTE_X) || PGROUNDDOWN(va) < p->data_size) {
+        release(&p->lock);
+        if(vmfault(p->pagetable, va, r_scause()) == 0) {
+          setkilled(p);
+        }
+      } else {
+        printf("[pid %d] PAGEFAULT va=0x%lx access=write cause=write-protect\n", p->pid, va);
+
+        *pte |= PTE_W;
+        sfence_vma();
+
+        int found = 0;
+        int i = 0;
+        while(i < p->mem_count) {
+          int idx = (p->fifo_start + i) % RSET_MAX_PAGES;
+          if(p->pages_in_mem[idx] == PGROUNDDOWN(va)) {
+            p->page_dirty[idx] = 1;
+            found = 1;
+            break;
+          }
+          i++;
+        }
+        
+        if(!found) {
+          if(p->mem_count >= RSET_MAX_PAGES) {
+            release(&p->lock);
+            do_evict();
+            acquire(&p->lock);
+          }
+          p->pages_in_mem[p->fifo_end] = PGROUNDDOWN(va);
+          p->page_dirty[p->fifo_end] = 1;
+          p->fifo_end = (p->fifo_end + 1) % RSET_MAX_PAGES;
+          p->mem_count++;
+          printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, PGROUNDDOWN(va), p->seq_num++);
+        }
+        
+        release(&p->lock);
+      }
+    } else {
+      release(&p->lock);
+      
+      if(vmfault(p->pagetable, va, r_scause()) == 0) {
+        setkilled(p);
+      }
+    }
+  } else if(r_scause() == 2) {
+    uint64 pc = r_sepc();
+    if(vmfault(p->pagetable, pc, 12) == 0) {
+      printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
+      printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+      setkilled(p);
+    }
   } else {
     printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
     printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());

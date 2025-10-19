@@ -1,12 +1,18 @@
+#ifndef FILE_H
+#define FILE_H
+
+#include "sleeplock.h"
+#include "fs.h"
+
 struct file {
   enum { FD_NONE, FD_PIPE, FD_INODE, FD_DEVICE } type;
-  int ref; // reference count
+  int ref;
   char readable;
   char writable;
-  struct pipe *pipe; // FD_PIPE
-  struct inode *ip;  // FD_INODE and FD_DEVICE
-  uint off;          // FD_INODE
-  short major;       // FD_DEVICE
+  struct pipe *pipe;
+  struct inode *ip;
+  uint off;
+  short major;
 };
 
 #define major(dev)  ((dev) >> 16 & 0xFFFF)
@@ -38,3 +44,5 @@ struct devsw {
 extern struct devsw devsw[];
 
 #define CONSOLE 1
+
+#endif

@@ -185,26 +185,22 @@ isdirempty(struct inode *dp)
   return 1;
 }
 
-uint64
-sys_unlink(void)
+int
+remove_file(char *path)
 {
   struct inode *ip, *dp;
   struct dirent de;
-  char name[DIRSIZ], path[MAXPATH];
+  char name[DIRSIZ];
   uint off;
 
-  if(argstr(0, path, MAXPATH) < 0)
-    return -1;
-
   begin_op();
-  if((dp = nameiparent(path, name)) == 0){
+  if((dp = nameiparent(path, name)) == 0) {
     end_op();
     return -1;
   }
 
   ilock(dp);
 
-  // Cannot unlink "." or "..".
   if(namecmp(name, ".") == 0 || namecmp(name, "..") == 0)
     goto bad;
 
@@ -213,16 +209,16 @@ sys_unlink(void)
   ilock(ip);
 
   if(ip->nlink < 1)
-    panic("unlink: nlink < 1");
-  if(ip->type == T_DIR && !isdirempty(ip)){
+    panic("remove_file: nlink < 1");
+  if(ip->type == T_DIR && !isdirempty(ip)) {
     iunlockput(ip);
     goto bad;
   }
 
   memset(&de, 0, sizeof(de));
   if(writei(dp, 0, (uint64)&de, off, sizeof(de)) != sizeof(de))
-    panic("unlink: writei");
-  if(ip->type == T_DIR){
+    panic("remove_file: writei");
+  if(ip->type == T_DIR) {
     dp->nlink--;
     iupdate(dp);
   }
@@ -242,7 +238,18 @@ bad:
   return -1;
 }
 
-static struct inode*
+uint64
+sys_unlink(void)
+{
+  char path[MAXPATH];
+  
+  if(argstr(0, path, MAXPATH) < 0)
+    return -1;
+  
+  return remove_file(path);
+}
+
+struct inode*
 create(char *path, short type, short major, short minor)
 {
   struct inode *ip, *dp;

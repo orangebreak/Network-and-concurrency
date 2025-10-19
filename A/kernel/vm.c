@@ -7,6 +7,9 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "memstat.h"
 
 /*
  * the kernel's page table.
@@ -223,18 +226,20 @@ uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
-  for(a = oldsz; a < newsz; a += PGSIZE){
+  a = oldsz;
+  while(a < newsz) {
     mem = kalloc();
-    if(mem == 0){
+    if(mem == 0) {
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
     memset(mem, 0, PGSIZE);
-    if(mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
+    if(mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R|PTE_U|(xperm & ~PTE_W)) != 0) {
       kfree(mem);
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
+    a += PGSIZE;
   }
   return newsz;
 }
@@ -344,23 +349,43 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 {
   uint64 n, va0, pa0;
   pte_t *pte;
+  struct proc *p = myproc();
 
-  while(len > 0){
+  while(len > 0) {
     va0 = PGROUNDDOWN(dstva);
     if(va0 >= MAXVA)
       return -1;
   
+    if(va0 < p->text_size) {
+      return -1;
+    }
+    
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+      if(va0 >= p->sz) {
+        return -1;
+      }
+      if((pa0 = vmfault(pagetable, va0, 15)) == 0) {
         return -1;
       }
     }
 
     pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
-    if((*pte & PTE_W) == 0)
+    if(pte == 0)
       return -1;
+    if(((*pte & PTE_V) != 0) && ((*pte & PTE_W) == 0)) {
+      *pte |= PTE_W;
+      int i = 0;
+      while(i < p->mem_count) {
+        int idx = (p->fifo_start + i) % RSET_MAX_PAGES;
+        if(p->pages_in_mem[idx] == va0) {
+          p->page_dirty[idx] = 1;
+          break;
+        }
+        i++;
+      }
+      sfence_vma();
+    }
       
     n = PGSIZE - (dstva - va0);
     if(n > len)
@@ -382,11 +407,15 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 {
   uint64 n, va0, pa0;
 
-  while(len > 0){
+  while(len > 0) {
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
     if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+      struct proc *p = myproc();
+      if(va0 >= p->sz) {
+        return -1;
+      }
+      if((pa0 = vmfault(pagetable, va0, 13)) == 0) {
         return -1;
       }
     }
@@ -412,18 +441,20 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   uint64 n, va0, pa0;
   int got_null = 0;
 
-  while(got_null == 0 && max > 0){
+  while(got_null == 0 && max > 0) {
     va0 = PGROUNDDOWN(srcva);
     pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
+    if(pa0 == 0) {
+      if((pa0 = vmfault(pagetable, va0, 13)) == 0)
+        return -1;
+    }
     n = PGSIZE - (srcva - va0);
     if(n > max)
       n = max;
 
     char *p = (char *) (pa0 + (srcva - va0));
-    while(n > 0){
-      if(*p == '\0'){
+    while(n > 0) {
+      if(*p == '\0') {
         *dst = '\0';
         got_null = 1;
         break;
@@ -438,49 +469,497 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 
     srcva = va0 + PGSIZE;
   }
-  if(got_null){
+  if(got_null) {
     return 0;
   } else {
     return -1;
   }
 }
 
-// allocate and map user memory if process is referencing a page
-// that was lazily allocated in sys_sbrk().
-// returns 0 if va is invalid or already mapped, or if
-// out of physical memory, and physical address if successful.
-uint64
-vmfault(pagetable_t pagetable, uint64 va, int read)
+static void
+free_slot(struct proc *p, int slot)
 {
-  uint64 mem;
-  struct proc *p = myproc();
+  if(slot < 0 || slot >= MAX_SWAP_PAGES)
+    panic("free_slot: invalid");
+  
+  int byte = slot / 8;
+  int bit = slot % 8;
+  
+  if((p->swap_slots[byte] & (1 << bit)) == 0)
+    panic("free_slot: already free");
 
-  if (va >= p->sz)
-    return 0;
+  p->swap_slots[byte] &= ~(1 << bit);
+}
+
+static int
+alloc_slot(struct proc *p)
+{
+  int i = 0;
+  while(i < MAX_SWAP_PAGES) {
+    int byte = i / 8;
+    int bit = i % 8;
+    if((p->swap_slots[byte] & (1 << bit)) == 0) {
+      p->swap_slots[byte] |= (1 << bit);
+      return i;
+    }
+    i++;
+  }
+  return -1;
+}
+
+int
+do_evict(void)
+{
+  struct proc *p = myproc();
+  uint64 victim_va;
+  pte_t *pte;
+  int victim_idx;
+
+  if(p->mem_count == 0) {
+    return -1;
+  }
+
+  printf("[pid %d] MEMFULL resident_count=%d max=%d\n", p->pid, p->mem_count, RSET_MAX_PAGES);
+
+  victim_idx = p->fifo_start;
+  victim_va = p->pages_in_mem[victim_idx];
+  
+  uint victim_seq = p->seq_num - p->mem_count;
+  printf("[pid %d] VICTIM va=0x%lx seq=%d algo=FIFO\n", p->pid, victim_va, victim_seq);
+
+  pte = walk(p->pagetable, victim_va, 0);
+  if(pte == 0 || (*pte & PTE_V) == 0) {
+    int i = victim_idx;
+    while(i != p->fifo_end) {
+      int next = (i + 1) % RSET_MAX_PAGES;
+      if(next == p->fifo_end) break;
+      p->pages_in_mem[i] = p->pages_in_mem[next];
+      p->page_dirty[i] = p->page_dirty[next];
+      i = (i + 1) % RSET_MAX_PAGES;
+    }
+    p->fifo_end = (p->fifo_end - 1 + RSET_MAX_PAGES) % RSET_MAX_PAGES;
+    p->mem_count--;
+    
+    return do_evict();
+  }
+  
+  uint64 pa = PTE2PA(*pte);
+  int dirty = p->page_dirty[victim_idx];
+
+  if(dirty) {
+    printf("[pid %d] EVICT va=0x%lx state=dirty\n", p->pid, victim_va);
+    
+    if(p->swap == 0 || p->swap->ip == 0) {
+      if(make_swap_for_proc(p) < 0) {
+        printf("[pid %d] SWAPMISSING cannot-create-swap-file\n", p->pid);
+        printf("[pid %d] KILL no-swap-file\n", p->pid);
+        setkilled(p);
+        return -1;
+      }
+    }
+
+    begin_op();
+    int slot = alloc_slot(p);
+    if(slot < 0) {
+      end_op();
+      printf("[pid %d] SWAPFULL\n", p->pid);
+      printf("[pid %d] KILL swap-exhausted\n", p->pid);
+      setkilled(p);
+      return -1;
+    }
+    
+    ilock(p->swap->ip);
+    int written = writei(p->swap->ip, 0, pa, slot * PGSIZE, PGSIZE);
+    iunlock(p->swap->ip);
+    
+    if(written != PGSIZE) {
+      printf("[pid %d] SWAPFULL\n", p->pid);
+      printf("[pid %d] KILL swap-write-failed written=%d expected=%d\n", p->pid, written, PGSIZE);
+      free_slot(p, slot);
+      end_op();
+      setkilled(p);
+      return -1;
+    }
+    end_op();
+
+    *pte = SLOT2PTE(slot);
+    printf("[pid %d] SWAPOUT va=0x%lx slot=%d\n", p->pid, victim_va, slot);
+  } else {
+    printf("[pid %d] EVICT va=0x%lx state=clean\n", p->pid, victim_va);
+    printf("[pid %d] DISCARD va=0x%lx\n", p->pid, victim_va);
+    *pte = 0;
+  }
+  
+  kfree((void*)pa);
+  sfence_vma();
+
+  p->page_dirty[victim_idx] = 0;
+  p->fifo_start = (p->fifo_start + 1) % RSET_MAX_PAGES;
+  p->mem_count--;
+
+  return 0;
+}
+
+static int
+load_exec_page(pagetable_t pagetable, uint64 va, struct inode *ip, int scause)
+{
+  if(ip == 0) {
+    return -1;
+  }
+  struct elfhdr elf;
+  struct proghdr ph;
+  uint off;
+  int i;
+  char *mem;
+  int perm = 0;
+
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
+  ilock(ip);
+
+  if(readi(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) {
+    iunlock(ip);
+    return -1;
+  }
+
+  i = 0;
+  off = elf.phoff;
+  while(i < elf.phnum) {
+    if(readi(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) {
+      iunlock(ip);
+      return -1;
+    }
+    
+    if(ph.type == ELF_PROG_LOAD && va >= ph.vaddr && va < ph.vaddr + ph.memsz) {
+      mem = kalloc();
+      if(mem == 0) {
+        iunlock(ip);
+        return -1;
+      }
+      
+      memset(mem, 0, PGSIZE);
+
+      perm = perms_from_flags(ph.flags) | PTE_U;
+      
+      if(ph.flags & PTE_X) {
+        perm &= ~PTE_W;
+      } else {
+        perm &= ~PTE_W;
+      }
+
+      if(mappages(pagetable, va, PGSIZE, (uint64)mem, perm) != 0) {
+        kfree(mem);
+        iunlock(ip);
+        return -1;
+      }
+      
+      if(ph.filesz > 0) {
+        uint page_offset = va - ph.vaddr;
+        if(page_offset < ph.filesz) {
+          uint file_offset = ph.off + page_offset;
+          uint read_size = PGSIZE;
+          if(page_offset + read_size > ph.filesz)
+            read_size = ph.filesz - page_offset;
+          
+          if(readi(ip, 0, (uint64)mem, file_offset, read_size) != read_size) {
+            uvmunmap(pagetable, va, 1, 1);
+            iunlock(ip);
+            return -1;
+          }
+        }
+      }
+
+      iunlock(ip);
+      return 0;
+    }
+    
+    i++;
+    off += sizeof(ph);
+  }
+
+  iunlock(ip);
+  return -1;
+}
+
+static void
+add_resident(struct proc *p, uint64 va)
+{
+  acquire(&p->lock);
+  if(p->mem_count >= RSET_MAX_PAGES) {
+    panic("add_resident: full");
+  }
+  p->pages_in_mem[p->fifo_end] = va;
+  p->page_dirty[p->fifo_end] = 0;
+  p->fifo_end = (p->fifo_end + 1) % RSET_MAX_PAGES;
+  p->mem_count++;
+  release(&p->lock);
+}
+
+uint64
+vmfault(pagetable_t pagetable, uint64 va, int scause)
+{
+  struct proc *p = myproc();
+  uint64 aligned_va;
+  pte_t *pte;
+  char *mem;
+  char* cause = "invalid";
+  char *access;
+
+  if(scause == 12) access = "exec";
+  else if(scause == 13) access = "read";
+  else access = "write";
+
+  aligned_va = PGROUNDDOWN(va);
+
+  if(aligned_va >= MAXVA) {
+    printf("[pid %d] KILL invalid-access va=0x%lx access=%s\n", p->pid, va, access);
     return 0;
   }
-  mem = (uint64) kalloc();
-  if(mem == 0)
-    return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
-    kfree((void *)mem);
-    return 0;
+
+  pte = walk(pagetable, aligned_va, 0);
+
+  if(pte != 0 && (*pte & PTE_V)) {
+    if(scause == 15 && !(*pte & PTE_W)) {
+      if(aligned_va < p->text_size) {
+        return 0;
+      }
+      *pte |= PTE_W;
+      
+      int i = 0;
+      while(i < p->mem_count) {
+        int idx = (p->fifo_start + i) % RSET_MAX_PAGES;
+        if(p->pages_in_mem[idx] == aligned_va) {
+          p->page_dirty[idx] = 1;
+          break;
+        }
+        i++;
+      }
+      
+      sfence_vma();
+      printf("[pid %d] DIRTY va=0x%lx\n", p->pid, aligned_va);
+    } else if(scause == 12 && !(*pte & PTE_X)) {
+      *pte |= PTE_X;
+      sfence_vma();
+      printf("[pid %d] EXEC va=0x%lx\n", p->pid, aligned_va);
+    }
+    uint64 pa = walkaddr(pagetable, aligned_va);
+    return pa;
   }
-  return mem;
+
+  if(pte != 0 && (*pte & PTE_S) && !(*pte & PTE_V)) {
+    printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=swap\n", p->pid, va, access);
+    int slot = PTE2SLOT(*pte);
+
+    printf("[pid %d] SWAPIN va=0x%lx slot=%d\n", p->pid, aligned_va, slot);
+
+    if(p->mem_count >= RSET_MAX_PAGES) {
+      if(do_evict() < 0) {
+        return -1;
+      }
+    }
+
+    mem = kalloc();
+    if(mem == 0) return -1;
+
+    if(p->swap == 0 || p->swap->ip == 0) {
+      kfree(mem);
+      return 0;
+    }
+    begin_op();
+    ilock(p->swap->ip);
+    if(readi(p->swap->ip, 0, (uint64)mem, slot * PGSIZE, PGSIZE) != PGSIZE) {
+      iunlock(p->swap->ip);
+      end_op();
+      kfree(mem);
+      return 0;
+    }
+    iunlock(p->swap->ip);
+    end_op();
+    
+    free_slot(p, slot);
+
+    if(mappages(pagetable, aligned_va, PGSIZE, (uint64)mem, PTE_U | PTE_R) != 0) {
+      kfree(mem);
+      return -1;
+    }
+    
+    add_resident(p, aligned_va);
+    
+    printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, aligned_va, p->seq_num++);
+
+    return (uint64)mem;
+  }
+
+  uint64 sp = p->trapframe->sp;
+  if(va < sp && va >= PGROUNDDOWN(sp) - PGSIZE) {
+    cause = "stack";
+    printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s\n", p->pid, va, access, cause);
+
+    if(p->mem_count >= RSET_MAX_PAGES) {
+      if(do_evict() < 0) {
+        return -1;
+      }
+    }
+
+    mem = kalloc();
+    if(mem == 0) return -1;
+    memset(mem, 0, PGSIZE);
+    
+    if(mappages(pagetable, aligned_va, PGSIZE, (uint64)mem, PTE_U|PTE_R) != 0) {
+      kfree(mem);
+      return -1;
+    }
+
+    add_resident(p, aligned_va);
+    
+    printf("[pid %d] ALLOC va=0x%lx\n", p->pid, aligned_va);
+    printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, aligned_va, p->seq_num++);
+    return (uint64)mem;
+  }
+
+  if(va < p->sz) {
+    if(scause == 12) {
+      cause = "exec";
+      printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s\n", p->pid, va, access, cause);
+
+      if(p->mem_count >= RSET_MAX_PAGES) {
+        if(do_evict() < 0) {
+          return 0;
+        }
+      }
+
+      if(load_exec_page(pagetable, aligned_va, p->exe_file, scause) < 0)
+        return 0;
+
+      add_resident(p, aligned_va);
+      printf("[pid %d] LOADEXEC va=0x%lx\n", p->pid, aligned_va);
+      printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, aligned_va, p->seq_num++);
+      uint64 pa2 = walkaddr(pagetable, aligned_va);
+      return pa2;
+    }
+
+    if(va >= p->data_size) {
+      cause = "heap";
+      printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s\n", p->pid, va, access, cause);
+      
+      if(p->mem_count >= RSET_MAX_PAGES) {
+        if(do_evict() < 0) {
+          return -1;
+        }
+      }
+
+      mem = kalloc();
+      if(mem == 0) return -1;
+      memset(mem, 0, PGSIZE);
+      
+      if(mappages(pagetable, aligned_va, PGSIZE, (uint64)mem, PTE_U|PTE_R) != 0) {
+        kfree(mem);
+        return -1;
+      }
+      
+      add_resident(p, aligned_va);
+      printf("[pid %d] ALLOC va=0x%lx\n", p->pid, aligned_va);
+      printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, aligned_va, p->seq_num++);
+      return (uint64)mem;
+
+    } else {
+      cause = "exec";
+      printf("[pid %d] PAGEFAULT va=0x%lx access=%s cause=%s\n", p->pid, va, access, cause);
+      
+      if(p->mem_count >= RSET_MAX_PAGES) {
+        if(do_evict() < 0) {
+          return -1;
+        }
+      }
+
+      if(load_exec_page(pagetable, aligned_va, p->exe_file, scause) < 0)
+        return -1;
+        
+      add_resident(p, aligned_va);
+      printf("[pid %d] LOADEXEC va=0x%lx\n", p->pid, aligned_va);
+      printf("[pid %d] RESIDENT va=0x%lx seq=%d\n", p->pid, aligned_va, p->seq_num++);
+      uint64 pa = walkaddr(pagetable, aligned_va);
+      return pa;
+    }
+  }
+
+  return 0;
 }
 
 int
 ismapped(pagetable_t pagetable, uint64 va)
 {
   pte_t *pte = walk(pagetable, va, 0);
-  if (pte == 0) {
+  if(pte == 0) {
     return 0;
   }
-  if (*pte & PTE_V){
+  if(*pte & PTE_V) {
     return 1;
   }
+  return 0;
+}
+
+int
+get_memstat(struct proc *p, uint64 user_addr)
+{
+  struct proc_mem_stat stat;
+  uint64 va;
+  int page_count = 0;
+  pte_t *pte;
+
+  stat.pid = p->pid;
+  stat.num_pages_total = 0;
+  stat.num_resident_pages = p->mem_count;
+  stat.num_swapped_pages = 0;
+  stat.next_fifo_seq = p->seq_num;
+
+  va = 0;
+  while(va < p->sz && page_count < MAX_PAGES_INFO) {
+    stat.num_pages_total++;
+
+    stat.pages[page_count].va = va;
+    stat.pages[page_count].state = UNMAPPED;
+    stat.pages[page_count].is_dirty = 0;
+    stat.pages[page_count].seq = 0;
+    stat.pages[page_count].swap_slot = -1;
+
+    pte = walk(p->pagetable, va, 0);
+    if(pte != 0) {
+      if(*pte & PTE_V) {
+        stat.pages[page_count].state = RESIDENT;
+        int i = 0;
+        while(i < p->mem_count) {
+          int idx = (p->fifo_start + i) % RSET_MAX_PAGES;
+          if(p->pages_in_mem[idx] == va) {
+            stat.pages[page_count].is_dirty = p->page_dirty[idx];
+            stat.pages[page_count].seq = p->seq_num - p->mem_count + i;
+            break;
+          }
+          i++;
+        }
+      } else if(*pte & PTE_S) {
+        stat.pages[page_count].state = SWAPPED;
+        stat.pages[page_count].swap_slot = PTE2SLOT(*pte);
+        stat.pages[page_count].is_dirty = 1;
+        stat.num_swapped_pages++;
+      }
+    }
+
+    page_count++;
+    va += PGSIZE;
+  }
+
+  while(va < p->sz) {
+    stat.num_pages_total++;
+    pte = walk(p->pagetable, va, 0);
+    if(pte != 0 && (*pte & PTE_S) && !(*pte & PTE_V)) {
+      stat.num_swapped_pages++;
+    }
+    va += PGSIZE;
+  }
+
+  if(copyout(p->pagetable, user_addr, (char*)&stat, sizeof(stat)) < 0) {
+    return -1;
+  }
+
   return 0;
 }

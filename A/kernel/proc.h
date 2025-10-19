@@ -1,3 +1,5 @@
+#include "param.h"
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -95,6 +97,12 @@ struct proc {
   // wait_lock must be held when using this:
   struct proc *parent;         // Parent process
 
+  uint64 pages_in_mem[RSET_MAX_PAGES];
+  char page_dirty[RSET_MAX_PAGES];
+  int mem_count;
+  int fifo_start;
+  int fifo_end;
+
   // these are private to the process, so p->lock need not be held.
   uint64 kstack;               // Virtual address of kernel stack
   uint64 sz;                   // Size of process memory (bytes)
@@ -104,4 +112,12 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  struct inode *exe_file;
+  uint64 text_size;
+  uint64 data_size;
+  uint seq_num;
+
+  struct file *swap;
+  char swap_slots[MAX_SWAP_PAGES / 8];
 };

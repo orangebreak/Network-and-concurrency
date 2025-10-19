@@ -12,4 +12,6 @@
 #define FSSIZE       2000  // size of file system in blocks
 #define MAXPATH      128   // maximum file path name
 #define USERSTACK    1     // user stack pages
+#define RSET_MAX_PAGES 16
+#define MAX_SWAP_PAGES 128
 
